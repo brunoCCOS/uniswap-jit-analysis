@@ -19,6 +19,7 @@ TOKEN_DECIMALS: dict[str, int] = {
     "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": 6,  # USDC
     "0xdac17f958d2ee523a2206206994597c13d831ec7": 6,  # USDT
     "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": 18,  # WETH
+    "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0": 18, # wstETH
     "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599": 8,  # WBTC
 }
 
@@ -26,6 +27,7 @@ TOKEN_SYMBOLS: dict[str, str] = {
     "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "USDC",
     "0xdac17f958d2ee523a2206206994597c13d831ec7": "USDT",
     "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": "WETH",
+    "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0": "wstETH",
     "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599": "WBTC",
 }
 
@@ -73,6 +75,22 @@ class PoolConfig:
 
 # fmt: off
 ALL_POOLS: list[PoolConfig] = [
+    PoolConfig(
+        pool_id="109830",
+        pool_dir=DATA_ROOT / "109830-weth-wsteth-fee-1",
+        token0_address="0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+        token1_address="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        tick_spacing=1,
+        fee_millionths=100,
+    ),
+    PoolConfig(
+        pool_id="e0554a4",
+        pool_dir=DATA_ROOT / "e0554a4-usdc-weth-fee-1",
+        token0_address="0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        token1_address="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        tick_spacing=1,
+        fee_millionths=100,
+    ),
     PoolConfig(
         pool_id="2697585",
         pool_dir=DATA_ROOT / "2697585-eth-usdc-fee-100",

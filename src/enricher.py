@@ -10,8 +10,9 @@ import polars as pl
 from tqdm import tqdm
 
 from src.config import PoolConfig
+from src.fee_accounting import one_range_fee, UnsupportedFeeCase
 from src.detector import JITSandwich, detect_jit
-from src.optimizers import run_simulation_optimizer, run_analytical_optimizer, _comb_ts_mult, MAX_OPT_K
+from src.optimizers import run_simulation_optimizer, run_analytical_optimizer, _comb_ts_mult
 from src.price import (
     Q96,
     parse_sqrt_x96,
@@ -61,6 +62,14 @@ def _empty_swap_record() -> dict:
         "total_fees_usd": None,
         "fees_to_jit_usd": None,
         "fees_to_passive_usd": None,
+        "fee_model_version": None,
+        "fee_model_status": None,
+        "legacy_fees_to_jit_usd": None,
+        "legacy_total_fees_usd": None,
+        "validated_fee_input_raw": None,
+        "validated_fee_jit_raw": None,
+        "validated_fee_input_token": None,
+        "fee_protocol_assumption": None,
         "jit_mint_tx": None,
         "jit_burn_tx": None,
         "jit_owner": None,
@@ -92,6 +101,22 @@ def _empty_swap_record() -> dict:
         "kh_actual_utility_usd": None,
         
         "comb_ts_mult": None,
+        "comb_status": None,
+        "comb_candidate_count": None,
+        "comb_elapsed_s": None,
+        "comb_timed_out": None,
+        "comb_truncated": None,
+        "comb_time_limit_s": None,
+        "comb_selection_elapsed_s": None,
+        "comb_total_elapsed_s": None,
+        "comb_selection_utility_usd": None,
+        "comb_selection_model": None,
+        "kh_selection_elapsed_s": None,
+        "kh_total_elapsed_s": None,
+        "kh_selection_utility_analytical_usd": None,
+        "kh_selection_score_status": None,
+        "kh_selection_model": None,
+        "kh_candidate_pairs": None,
     }
 
 
@@ -211,8 +236,12 @@ def _handle_swap(
         price_impact = (final_price - initial_price) / initial_price * 100.0
 
     # Volume in USD (use input token amount)
-    a0 = float(row.get("amount0") or 0)
-    a1 = float(row.get("amount1") or 0)
+    # Parse signed raw token quantities before any float-based USD reporting.
+    # Float is not safe for the 18-decimal token amounts used for optimization.
+    a0_raw = _int(row.get("amount0")) or 0
+    a1_raw = _int(row.get("amount1")) or 0
+    a0 = float(a0_raw)
+    a1 = float(a1_raw)
     p0 = float(row.get("token0_price_usd") or 0)
     p1 = float(row.get("token1_price_usd") or 0)
 
@@ -306,6 +335,39 @@ def _handle_swap(
         passive_liq_weighted = float(total_liq - jit_liq_at_start)
         jit_fraction = jit_liq_at_start / total_liq if total_liq else 0.0
 
+    # RQ1 audited fee path. This does not assert realized LP fee revenue.
+    # For unsupported swaps retain the previous modeled figures *only* with
+    # an explicit unvalidated status, preventing silent scientific claims.
+    legacy_fees_to_jit_usd = fees_to_jit
+    legacy_total_fees_usd = total_fees
+    audited_fee = None
+    fee_status = 'not_jit'
+    if jit is not None:
+        try:
+            input_is_0 = int(row.get('amount0') or 0) > 0
+            audited_fee = one_range_fee(
+                start_sqrt=int(initial_sqrt), end_sqrt=int(final_sqrt),
+                start_tick=int(initial_tick), end_tick=int(final_tick),
+                amount0_raw=int(row.get('amount0') or 0),
+                amount1_raw=int(row.get('amount1') or 0),
+                active_liquidity=int(active_liq_start),
+                reported_end_liquidity=int(reported_liq),
+                jit_liquidity=int(jit.jit_liquidity),
+                jit_lower=int(jit.tick_lower), jit_upper=int(jit.tick_upper),
+                spacing=int(cfg.tick_spacing), fee_pips=int(cfg.fee_millionths),
+                input_price_usd=p0 if input_is_0 else p1,
+                input_decimals=dec0 if input_is_0 else dec1,
+            )
+            fee_status = audited_fee.status
+            fees_to_jit = audited_fee.jit_fee_usd
+            total_fees = audited_fee.total_fee_usd
+            fees_to_passive = audited_fee.passive_fee_usd
+            jit_fraction = (jit.jit_liquidity / active_liq_start)
+            passive_liq_weighted = active_liq_start - jit.jit_liquidity
+            jit_liq_weighted = jit.jit_liquidity
+        except (UnsupportedFeeCase, ValueError, TypeError) as ex:
+            fee_status = f'legacy_unvalidated:{ex}'
+
     # ── Tick boundary prices ───────────────────────────────────────────────
     initial_tick_price = sqrt_x96_to_price(tick_to_sqrt_x96(initial_tick), dec0, dec1)
     final_tick_price = sqrt_x96_to_price(tick_to_sqrt_x96(final_tick), dec0, dec1)
@@ -342,15 +404,15 @@ def _handle_swap(
                 cfact_net_input = int(total_seg_vol * 10**dec0 / p0)
             else:
                 cfact_net_input = (
-                    int(int(a1) * (1 - fee_rate))
+                    int(a1_raw * (1 - fee_rate))
                     if direction_up
-                    else int(int(a0) * (1 - fee_rate))
+                    else int(a0_raw * (1 - fee_rate))
                 )
         else:
             cfact_net_input = (
-                int(int(a1) * (1 - fee_rate))
+                int(a1_raw * (1 - fee_rate))
                 if direction_up
-                else int(int(a0) * (1 - fee_rate))
+                else int(a0_raw * (1 - fee_rate))
             )
 
         no_jit_sqrt, no_jit_segs = _simulate_without_jit(
@@ -382,7 +444,7 @@ def _handle_swap(
         no_jit_sqrt_str = str(no_jit_sqrt) if no_jit_sqrt else None
 
         tick_span_k = abs((no_jit_tick or initial_tick) - initial_tick) // cfg.tick_spacing
-        comb_ts_mult = _comb_ts_mult(tick_span_k)
+        comb_ts_mult = 1  # Native tick grid: no actual coarsening implemented
         comb_tick_spacing = cfg.tick_spacing * comb_ts_mult
 
         opt_args = dict(
@@ -395,19 +457,13 @@ def _handle_swap(
             p0=p0,
             p1=p1,
             direction_up=direction_up,
-            amount_in_raw=a1 if direction_up else a0,
+            amount_in_raw=a1_raw if direction_up else a0_raw,
             no_jit_final_tick=no_jit_tick or initial_tick,
-            budget=jit_liq_usd or 0.0,
+            budget=jit_liq_usd or 0.0
         )
-        if tick_span_k > MAX_OPT_K:
-            opt = None
-            kh = None
-            if jit is not None:
-                from pprint import pprint
-                pprint(f"{type(kh)}, {type(jit)}")
-        else:
-            opt = run_simulation_optimizer(**opt_args, comb_tick_spacing=comb_tick_spacing)
-            kh = run_analytical_optimizer(**opt_args)
+        
+        opt = run_simulation_optimizer(**opt_args, time_constrain=20, comb_tick_spacing=comb_tick_spacing)
+        kh = run_analytical_optimizer(**opt_args)
 
     else:
         no_jit_sqrt_str = no_jit_price = no_jit_tick = no_jit_impact = None
@@ -449,6 +505,14 @@ def _handle_swap(
             "total_fees_usd": total_fees,
             "fees_to_jit_usd": fees_to_jit,
             "fees_to_passive_usd": fees_to_passive,
+            "fee_model_version": "RQ1_integer_one_range_v1" if audited_fee else "legacy_unvalidated" if jit else None,
+            "fee_model_status": fee_status,
+            "legacy_fees_to_jit_usd": legacy_fees_to_jit_usd if jit else None,
+            "legacy_total_fees_usd": legacy_total_fees_usd if jit else None,
+            "validated_fee_input_raw": str(audited_fee.fee_input_raw) if audited_fee else None,
+            "validated_fee_jit_raw": str(audited_fee.jit_fee_raw) if audited_fee else None,
+            "validated_fee_input_token": "token0" if a0_raw > 0 else "token1" if a1_raw > 0 else None,
+            "fee_protocol_assumption": "zero_protocol_fee_RESEARCH_ASSUMPTION" if audited_fee else None,
             "jit_mint_tx": jit.mint_tx if jit else None,
             "jit_burn_tx": jit.burn_tx if jit else None,
             "jit_owner": jit.owner if jit else None,
@@ -479,6 +543,22 @@ def _handle_swap(
             "kh_actual_utility_usd": kh["kh_actual_utility_usd"] if kh else None,
 
             "comb_ts_mult": comb_ts_mult if jit else None,
+            "comb_status": (opt.get("comb_status") if opt else ("failed" if jit else None)),
+            "comb_candidate_count": opt.get("comb_candidate_count") if opt else None,
+            "comb_elapsed_s": opt.get("comb_elapsed_s") if opt else None,
+            "comb_timed_out": opt.get("comb_timed_out") if opt else None,
+            "comb_truncated": opt.get("comb_truncated") if opt else None,
+            "comb_time_limit_s": opt.get("comb_time_limit_s") if opt else None,
+            "comb_selection_elapsed_s": opt.get("comb_selection_elapsed_s") if opt else None,
+            "comb_total_elapsed_s": opt.get("comb_total_elapsed_s") if opt else None,
+            "comb_selection_utility_usd": opt.get("comb_selection_utility_usd") if opt else None,
+            "comb_selection_model": opt.get("comb_selection_model") if opt else None,
+            "kh_selection_elapsed_s": kh.get("kh_selection_elapsed_s") if kh else None,
+            "kh_total_elapsed_s": kh.get("kh_total_elapsed_s") if kh else None,
+            "kh_selection_utility_analytical_usd": kh.get("kh_selection_utility_analytical_usd") if kh else None,
+            "kh_selection_score_status": kh.get("kh_selection_score_status") if kh else None,
+            "kh_selection_model": kh.get("kh_selection_model") if kh else None,
+            "kh_candidate_pairs": kh.get("kh_candidate_pairs") if kh else None,
         }
     )
     swap_records.append(rec)
@@ -801,20 +881,31 @@ def enrich_pool(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _int(v) -> int | None:
-    if v is None:
-        return None
-    try:
-        return int(float(v))
-    except (ValueError, TypeError):
-        return None
+def _parse_integer_exact(value) -> int | None:
+    """Parse integer event fields without binary64 rounding.
 
+    The loader supplies liquidity as text. Reject unsafe floating-point
+    liquidity rather than silently changing an on-chain uint128 value.
+    """
+    from decimal import Decimal, InvalidOperation
+    if value is None or value == "":
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer() or abs(value) > 2**53:
+            raise ValueError("Unsafe floating-point event integer; load as string")
+        return int(value)
+    try:
+        n = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid event integer {value!r}") from exc
+    if not n.is_finite() or n != n.to_integral_value():
+        raise ValueError(f"Non-integral event integer {value!r}")
+    return int(n)
+
+def _int(v) -> int | None:
+    return _parse_integer_exact(v)
 
 def _int_liq(v) -> int:
-    """Parse liquidity value (float in CSV due to nulls) to int."""
-    if v is None:
-        return 0
-    try:
-        return int(float(v))
-    except (ValueError, TypeError):
-        return 0
+    return _parse_integer_exact(v) or 0

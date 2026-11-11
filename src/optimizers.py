@@ -29,9 +29,26 @@ import os
 import sys
 
 # Make the JITUniswapOptimization library importable without installing it.
-_JIT_REPO = os.path.expanduser("~/usr/uniswap/JITUniswapOptimization")
-if _JIT_REPO not in sys.path:
-    sys.path.insert(0, _JIT_REPO)
+from pathlib import Path
+import os
+import sys
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+_JIT_REPO = Path(
+    os.environ.get(
+        "JIT_OPTIMIZATION_PATH",
+        str(PROJECT_ROOT.parent / "JITUniswapOptimization"),
+    )
+).expanduser().resolve()
+
+if not (_JIT_REPO / "optimization" / "utility.py").is_file():
+    raise FileNotFoundError(
+        f"JITUniswapOptimization não encontrado em: {_JIT_REPO}"
+    )
+
+if str(_JIT_REPO) not in sys.path:
+    sys.path.insert(0, str(_JIT_REPO))
 
 from uniswap_utils.state import State  # noqa: E402  (after sys.path mutation)
 from uniswap_utils.swap import Swap  # noqa: E402
@@ -39,6 +56,11 @@ from uniswap_utils.position import Position
 from optimization.utility import Utility  # noqa: E402
 
 import math
+import logging
+import time
+from decimal import Decimal, localcontext
+
+_LOG = logging.getLogger(__name__)
 
 from src.detector import JITSandwich
 from src.config import PoolConfig
@@ -66,9 +88,13 @@ def _comb_ts_mult(K: int) -> int:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _sqrt_human(pool_state: PoolState, dec0: int, dec1: int) -> float:
-    """Convert Q64.96 sqrtPriceX96 to the human-unit sqrt price used by the lib."""
-    return pool_state.sqrt_x96 / Q96 * 10 ** ((dec0 - dec1) / 2)
+def _sqrt_human(pool_state: PoolState, dec0: int, dec1: int) -> Decimal:
+    """Convert Q64.96 sqrtPriceX96 without any binary64 intermediate."""
+    with localcontext() as ctx:
+        ctx.prec = 90
+        return (Decimal(pool_state.sqrt_x96) / Decimal(Q96)) * (
+            Decimal(10) ** (Decimal(dec0 - dec1) / Decimal(2))
+        )
 
 
 def _build_passive_dict(
@@ -158,17 +184,17 @@ def _build_jit_objects(
     dec0, dec1 = cfg.token0_decimals, cfg.token1_decimals
 
     # Scale factor between raw Uniswap L and library L (see module docstring).
-    liq_scale = 10 ** ((dec0 + dec1) / 2)
+    liq_scale = Decimal(10) ** (Decimal(dec0 + dec1) / Decimal(2))
 
     # Build passive dict in raw units, then convert to library units.
     passive_dict_raw = _build_passive_dict(
         pool_state, jit, cfg.tick_spacing, active_liq_start
     )
-    passive_dict_lib = {k: float(v) / liq_scale for k, v in passive_dict_raw.items()}
+    passive_dict_lib = {k: Decimal(v) / liq_scale for k, v in passive_dict_raw.items()}
 
     # Amount in library units (human token amounts).
     dec_in = dec1 if direction_up else dec0
-    amount_in_lib = amount_in_raw / 10**dec_in
+    amount_in_lib = Decimal(str(amount_in_raw)) / Decimal(10**dec_in)
 
     jit_state = State(
         price_sqrt=_sqrt_human(pool_state, dec0, dec1),
@@ -177,6 +203,8 @@ def _build_jit_objects(
         fee_rate=cfg.fee_millionths / 1_000_000,
         dec0=dec0,
         dec1=dec1,
+        raw_sqrt_x96=int(pool_state.sqrt_x96),
+        passive_raw=passive_dict_raw,
     )
     swap = Swap(
         amount_in=amount_in_lib,
@@ -186,7 +214,7 @@ def _build_jit_objects(
     utility = Utility(swap, p0, p1)
 
     # Actual on-chain JIT position in library L units.
-    jit_liq_lib = jit.jit_liquidity / liq_scale
+    jit_liq_lib = Decimal(jit.jit_liquidity) / liq_scale
     actual_util = float(utility.positions_utility(Position(jit_liq_lib, jit.tick_lower, jit.tick_upper)))
 
     return utility, actual_util, liq_scale
@@ -219,6 +247,12 @@ def run_simulation_optimizer(
     Returns a dict with keys matching the enricher's `optimal_*` columns plus
     `actual_utility_usd`.  Returns None on any error.
     """
+    t_total_start = time.perf_counter()
+    if comb_tick_spacing is not None and comb_tick_spacing != cfg.tick_spacing:
+        raise NotImplementedError(
+            "Optimizer candidate-grid coarsening is not implemented; "
+            "do not label this run with a coarsened tick spacing."
+        )
     try:
         utility, actual_util, liq_scale = _build_jit_objects(
             state, jit, cfg, amount_in_raw, direction_up, p0, p1, active_liq_start,
@@ -228,13 +262,21 @@ def run_simulation_optimizer(
         # dict that CombinatorialOptimizer.optimize produces internally, and
         # it has no "candidate_ts" parameter (that kwarg isn't accepted by
         # the combinatorial search path at all and raises a TypeError).
+        t_selection_start = time.perf_counter()
         results = utility.optimize(
             budget,
             method="combinatorial",
             time_constrain=time_constrain,
         )
+        selection_elapsed_s = time.perf_counter() - t_selection_start
         if not results or results[0].lower_tick is None:
-            return None
+            # No feasible strategy returned: distinguish from valid zero liquidity.
+            return {"optimal_tick_lower": None, "optimal_tick_upper": None,
+                    "optimal_jit_liquidity": None, "optimal_utility_usd": None,
+                    "actual_utility_usd": actual_util,
+                    "comb_status": "no_position", "comb_candidate_count": 0,
+                    "comb_elapsed_s": None, "comb_timed_out": None,
+                    "comb_truncated": None, "comb_time_limit_s": time_constrain}
         position = results[0]
         optimal_util = float(
             utility.positions_utility(position)
@@ -243,11 +285,22 @@ def run_simulation_optimizer(
             "optimal_tick_lower": position.lower_tick,
             "optimal_tick_upper": position.upper_tick,
             # Convert library L back to raw Uniswap L for comparability.
-            "optimal_jit_liquidity": float(position.liq) * liq_scale,
+            "optimal_jit_liquidity": float(Decimal(str(position.liq)) * Decimal(str(liq_scale))),
             "optimal_utility_usd": optimal_util,
             "actual_utility_usd": actual_util,
+            "comb_status": (utility.last_optimizer_metadata or {}).get("status", "unknown"),
+            "comb_candidate_count": (utility.last_optimizer_metadata or {}).get("candidate_count"),
+            "comb_elapsed_s": (utility.last_optimizer_metadata or {}).get("elapsed_s"),
+            "comb_timed_out": (utility.last_optimizer_metadata or {}).get("timed_out"),
+            "comb_truncated": (utility.last_optimizer_metadata or {}).get("truncated"),
+            "comb_time_limit_s": time_constrain,
+            "comb_selection_elapsed_s": selection_elapsed_s,
+            "comb_selection_utility_usd": (utility.last_optimizer_metadata or {}).get("best_utility"),
+            "comb_selection_model": "simulation_based",
+            "comb_total_elapsed_s": time.perf_counter() - t_total_start,
         }
     except Exception:
+        _LOG.exception("RQ1 combinatorial optimizer failed")
         return None
 
 
@@ -271,16 +324,17 @@ def run_analytical_optimizer(
     Returns a dict with keys matching the enricher's `kh_*` columns plus
     `kh_actual_utility_usd`.  Returns None on any error.
     """
+    t_total_start = time.perf_counter()
     try:
         utility, actual_util, liq_scale = _build_jit_objects(
             state, jit, cfg, amount_in_raw, direction_up, p0, p1, active_liq_start,
         )
+        t_selection_start = time.perf_counter()
         results = utility.optimize(budget, method="analytical")
-        if not results:
-            return None
-        optimal_util = float(
-            utility.positions_utility(results)
-        )
+        selection_elapsed_s = time.perf_counter() - t_selection_start
+        # An empty KH allocation is a valid no-liquidity decision, not a failure.
+        # Preserve it as a zero-utility observation with timing metadata.
+        optimal_util = float(utility.positions_utility(results)) if results else 0.0
 
         output = {
             "kh_range-0_tick_lower": None, 
@@ -292,14 +346,20 @@ def run_analytical_optimizer(
             "kh_range-1_jit_liquidity": None, 
 
             "kh_optimal_utility_usd": None, 
-            "kh_actual_utility_usd": None, 
+            "kh_actual_utility_usd": None,
+            "kh_selection_elapsed_s": selection_elapsed_s,
+            "kh_selection_utility_analytical_usd": (utility.last_analytical_metadata or {}).get("analytical_selection_utility_usd"),
+            "kh_selection_score_status": (utility.last_analytical_metadata or {}).get("analytical_score_status"),
+            "kh_selection_model": "KH_closed_form",
+            "kh_candidate_pairs": (utility.last_analytical_metadata or {}).get("candidate_pairs"),
+            "kh_total_elapsed_s": time.perf_counter() - t_total_start,
         }
 
         for i, position in enumerate(results):
             output.update({
                 f"kh_range-{i}_tick_lower": position.lower_tick,
                 f"kh_range-{i}_tick_upper": position.upper_tick,
-                f"kh_range-{i}_jit_liquidity": float(position.liq) * liq_scale,
+                f"kh_range-{i}_jit_liquidity": float(Decimal(str(position.liq)) * Decimal(str(liq_scale))),
             })
 
         output.update({
@@ -309,4 +369,5 @@ def run_analytical_optimizer(
             
         return output
     except Exception:
+        _LOG.exception("RQ1 KH optimizer failed")
         return None
