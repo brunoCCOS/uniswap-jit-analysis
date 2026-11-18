@@ -244,6 +244,7 @@ def run_simulation_optimizer(
     `actual_utility_usd`.  Returns None on any error.
     """
     t_total_start = time.perf_counter()
+    t_total_cpu_start = time.process_time()
     if comb_tick_spacing is not None and comb_tick_spacing != cfg.tick_spacing:
         raise NotImplementedError(
             "Optimizer candidate-grid coarsening is not implemented; "
@@ -259,6 +260,7 @@ def run_simulation_optimizer(
         # it has no "candidate_ts" parameter (that kwarg isn't accepted by
         # the combinatorial search path at all and raises a TypeError).
         t_selection_start = time.perf_counter()
+        t_selection_cpu_start = time.process_time()
         results = utility.optimize(
             budget,
             method="combinatorial",
@@ -266,6 +268,7 @@ def run_simulation_optimizer(
             max_number_pos=None if deadline_only else 10000,
         )
         selection_elapsed_s = time.perf_counter() - t_selection_start
+        selection_cpu_s = time.process_time() - t_selection_cpu_start
         if not results or results[0].lower_tick is None:
             metadata = utility.last_optimizer_metadata or {}
             return {
@@ -285,7 +288,9 @@ def run_simulation_optimizer(
                 "comb_search_space_size": metadata.get("search_space_size"),
                 "comb_elapsed_s": metadata.get("elapsed_s"),
                 "comb_selection_elapsed_s": selection_elapsed_s,
+                "comb_selection_cpu_s": selection_cpu_s,
                 "comb_total_elapsed_s": time.perf_counter() - t_total_start,
+                "comb_total_cpu_s": time.process_time() - t_total_cpu_start,
                 "comb_timed_out": metadata.get("timed_out"),
                 "comb_truncated": metadata.get("truncated"),
                 "comb_time_limit_s": time_constrain,
@@ -309,9 +314,11 @@ def run_simulation_optimizer(
             "comb_truncated": (utility.last_optimizer_metadata or {}).get("truncated"),
             "comb_time_limit_s": time_constrain,
             "comb_selection_elapsed_s": selection_elapsed_s,
+                "comb_selection_cpu_s": selection_cpu_s,
             "comb_selection_utility_usd": (utility.last_optimizer_metadata or {}).get("best_utility"),
             "comb_selection_model": "simulation_based",
             "comb_total_elapsed_s": time.perf_counter() - t_total_start,
+                "comb_total_cpu_s": time.process_time() - t_total_cpu_start,
             "comb_search_history": (utility.last_optimizer_metadata or {}).get("history", []),
             "comb_search_space_size": (utility.last_optimizer_metadata or {}).get("search_space_size"),
         }
@@ -341,13 +348,16 @@ def run_analytical_optimizer(
     `kh_actual_utility_usd`.  Returns None on any error.
     """
     t_total_start = time.perf_counter()
+    t_total_cpu_start = time.process_time()
     try:
         utility, liq_scale = _build_jit_objects(
             state, jit, cfg, amount_in_raw, direction_up, p0, p1, active_liq_start,
         )
         t_selection_start = time.perf_counter()
+        t_selection_cpu_start = time.process_time()
         results = utility.optimize(budget, method="analytical")
         selection_elapsed_s = time.perf_counter() - t_selection_start
+        selection_cpu_s = time.process_time() - t_selection_cpu_start
         # An empty KH allocation is a valid no-liquidity decision, not a failure.
         # Preserve it as a zero-utility observation with timing metadata.
         components = utility.positions_utility_components(results) if results else {"utility_usd": 0.0, "fees_usd": 0.0, "inventory_pnl_usd": 0.0, "initial_value_usd": 0.0, "final_value_usd": 0.0}
@@ -366,11 +376,13 @@ def run_analytical_optimizer(
             "utility_components": components, 
             "kh_actual_utility_usd": None,
             "kh_selection_elapsed_s": selection_elapsed_s,
+            "kh_selection_cpu_s": selection_cpu_s,
             "kh_selection_utility_analytical_usd": (utility.last_analytical_metadata or {}).get("analytical_selection_utility_usd"),
             "kh_selection_score_status": (utility.last_analytical_metadata or {}).get("analytical_score_status"),
             "kh_selection_model": "KH_closed_form",
             "kh_candidate_pairs": (utility.last_analytical_metadata or {}).get("candidate_pairs"),
             "kh_total_elapsed_s": time.perf_counter() - t_total_start,
+            "kh_total_cpu_s": time.process_time() - t_total_cpu_start,
         }
 
         for i, position in enumerate(results):
