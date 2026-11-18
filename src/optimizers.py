@@ -177,8 +177,7 @@ def _build_jit_objects(
     """
     Construct the cross-repo Swap + Utility objects with proper unit scaling.
 
-    Returns (utility, actual_utility_usd, liq_scale) where:
-    - actual_utility_usd is the simulation P&L of the actual on-chain JIT position
+    Returns (utility, liq_scale); observed JIT is evaluated separately.
     - liq_scale = 10^((dec0+dec1)/2) converts library L back to raw Uniswap L
     """
     dec0, dec1 = cfg.token0_decimals, cfg.token1_decimals
@@ -213,11 +212,7 @@ def _build_jit_objects(
     )
     utility = Utility(swap, p0, p1)
 
-    # Actual on-chain JIT position in library L units.
-    jit_liq_lib = Decimal(jit.jit_liquidity) / liq_scale
-    actual_util = float(utility.positions_utility(Position(jit_liq_lib, jit.tick_lower, jit.tick_upper)))
-
-    return utility, actual_util, liq_scale
+    return utility, liq_scale
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -240,6 +235,7 @@ def run_simulation_optimizer(
     budget: float,
     comb_tick_spacing: int | None = None,
     time_constrain: float | None = None,
+    deadline_only: bool = True,
 ) -> dict | None:
     """
     Combinatorial (simulation-based) optimizer.
@@ -254,7 +250,7 @@ def run_simulation_optimizer(
             "do not label this run with a coarsened tick spacing."
         )
     try:
-        utility, actual_util, liq_scale = _build_jit_objects(
+        utility, liq_scale = _build_jit_objects(
             state, jit, cfg, amount_in_raw, direction_up, p0, p1, active_liq_start,
         )
         # Utility.optimize(method="combinatorial") returns a list[Position]
@@ -267,27 +263,45 @@ def run_simulation_optimizer(
             budget,
             method="combinatorial",
             time_constrain=time_constrain,
+            max_number_pos=None if deadline_only else 10000,
         )
         selection_elapsed_s = time.perf_counter() - t_selection_start
         if not results or results[0].lower_tick is None:
-            # No feasible strategy returned: distinguish from valid zero liquidity.
-            return {"optimal_tick_lower": None, "optimal_tick_upper": None,
-                    "optimal_jit_liquidity": None, "optimal_utility_usd": None,
-                    "actual_utility_usd": actual_util,
-                    "comb_status": "no_position", "comb_candidate_count": 0,
-                    "comb_elapsed_s": None, "comb_timed_out": None,
-                    "comb_truncated": None, "comb_time_limit_s": time_constrain}
+            metadata = utility.last_optimizer_metadata or {}
+            return {
+                "optimal_tick_lower": None, "optimal_tick_upper": None,
+                "optimal_jit_liquidity": None,
+                "optimal_utility_usd": 0.0 if metadata.get("best_utility") == 0.0 else None,
+                "utility_components": {
+                    "utility_usd": 0.0, "fees_usd": 0.0, "inventory_pnl_usd": 0.0,
+                    "initial_value_usd": 0.0, "final_value_usd": 0.0,
+                    "initial_token0_amount": "0", "initial_token1_amount": "0",
+                    "final_token0_amount": "0", "final_token1_amount": "0",
+                    # A zero-position baseline still executes the swap; don't
+                    # invent its final state if the optimizer didn't simulate it.
+                } if metadata.get("best_utility") == 0.0 else {},
+                "comb_status": metadata.get("status", "no_position"),
+                "comb_candidate_count": metadata.get("candidate_count", 0),
+                "comb_search_space_size": metadata.get("search_space_size"),
+                "comb_elapsed_s": metadata.get("elapsed_s"),
+                "comb_selection_elapsed_s": selection_elapsed_s,
+                "comb_total_elapsed_s": time.perf_counter() - t_total_start,
+                "comb_timed_out": metadata.get("timed_out"),
+                "comb_truncated": metadata.get("truncated"),
+                "comb_time_limit_s": time_constrain,
+                "comb_search_history": metadata.get("history", []),
+            }
         position = results[0]
-        optimal_util = float(
-            utility.positions_utility(position)
-        )
+        components = utility.positions_utility_components(position)
+        optimal_util = components["utility_usd"]
         return {
             "optimal_tick_lower": position.lower_tick,
             "optimal_tick_upper": position.upper_tick,
             # Convert library L back to raw Uniswap L for comparability.
             "optimal_jit_liquidity": float(Decimal(str(position.liq)) * Decimal(str(liq_scale))),
             "optimal_utility_usd": optimal_util,
-            "actual_utility_usd": actual_util,
+            "utility_components": components,
+            "actual_utility_usd": None,
             "comb_status": (utility.last_optimizer_metadata or {}).get("status", "unknown"),
             "comb_candidate_count": (utility.last_optimizer_metadata or {}).get("candidate_count"),
             "comb_elapsed_s": (utility.last_optimizer_metadata or {}).get("elapsed_s"),
@@ -298,9 +312,11 @@ def run_simulation_optimizer(
             "comb_selection_utility_usd": (utility.last_optimizer_metadata or {}).get("best_utility"),
             "comb_selection_model": "simulation_based",
             "comb_total_elapsed_s": time.perf_counter() - t_total_start,
+            "comb_search_history": (utility.last_optimizer_metadata or {}).get("history", []),
+            "comb_search_space_size": (utility.last_optimizer_metadata or {}).get("search_space_size"),
         }
     except Exception:
-        _LOG.exception("RQ1 combinatorial optimizer failed")
+        _LOG.exception("Combinatorial optimizer failed")
         return None
 
 
@@ -326,7 +342,7 @@ def run_analytical_optimizer(
     """
     t_total_start = time.perf_counter()
     try:
-        utility, actual_util, liq_scale = _build_jit_objects(
+        utility, liq_scale = _build_jit_objects(
             state, jit, cfg, amount_in_raw, direction_up, p0, p1, active_liq_start,
         )
         t_selection_start = time.perf_counter()
@@ -334,7 +350,8 @@ def run_analytical_optimizer(
         selection_elapsed_s = time.perf_counter() - t_selection_start
         # An empty KH allocation is a valid no-liquidity decision, not a failure.
         # Preserve it as a zero-utility observation with timing metadata.
-        optimal_util = float(utility.positions_utility(results)) if results else 0.0
+        components = utility.positions_utility_components(results) if results else {"utility_usd": 0.0, "fees_usd": 0.0, "inventory_pnl_usd": 0.0, "initial_value_usd": 0.0, "final_value_usd": 0.0}
+        optimal_util = components["utility_usd"]
 
         output = {
             "kh_range-0_tick_lower": None, 
@@ -345,7 +362,8 @@ def run_analytical_optimizer(
             "kh_range-1_tick_upper": None, 
             "kh_range-1_jit_liquidity": None, 
 
-            "kh_optimal_utility_usd": None, 
+            "kh_optimal_utility_usd": None,
+            "utility_components": components, 
             "kh_actual_utility_usd": None,
             "kh_selection_elapsed_s": selection_elapsed_s,
             "kh_selection_utility_analytical_usd": (utility.last_analytical_metadata or {}).get("analytical_selection_utility_usd"),
@@ -364,10 +382,29 @@ def run_analytical_optimizer(
 
         output.update({
             f"kh_optimal_utility_usd": optimal_util,
-            f"kh_actual_utility_usd": actual_util
+            f"kh_actual_utility_usd": None
         })
             
         return output
     except Exception:
-        _LOG.exception("RQ1 KH optimizer failed")
+        _LOG.exception("Analytical optimizer failed")
         return None
+
+
+def evaluate_observed_jit(
+    state: PoolState, initial_sqrt: int, initial_tick: int,
+    active_liq_start: int, jit: JITSandwich, cfg: PoolConfig,
+    p0: float, p1: float, direction_up: bool, amount_in_raw: float,
+    no_jit_final_tick: int, budget: float,
+) -> dict:
+    """Score the observed allocation once, independent of both optimizers."""
+    try:
+        utility, scale = _build_jit_objects(
+            state, jit, cfg, amount_in_raw, direction_up, p0, p1, active_liq_start
+        )
+        position = Position(Decimal(jit.jit_liquidity) / scale, jit.tick_lower, jit.tick_upper)
+        return {"status": "completed", **utility.positions_utility_components(position)}
+    except Exception as exc:
+        _LOG.exception("Observed JIT scoring failed")
+        return {"status": "failed", "error": str(exc)}
+

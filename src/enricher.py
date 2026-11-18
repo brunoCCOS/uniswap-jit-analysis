@@ -5,6 +5,9 @@ Main enrichment pipeline: sequential event walk producing per-swap and per-tick-
 from __future__ import annotations
 
 import math
+import json
+from dataclasses import dataclass, field
+from statistics import mean, stdev
 
 import polars as pl
 from tqdm import tqdm
@@ -12,7 +15,7 @@ from tqdm import tqdm
 from src.config import PoolConfig
 from src.fee_accounting import one_range_fee, UnsupportedFeeCase
 from src.detector import JITSandwich, detect_jit
-from src.optimizers import run_simulation_optimizer, run_analytical_optimizer, _comb_ts_mult
+from src.optimizers import run_simulation_optimizer, run_analytical_optimizer, evaluate_observed_jit
 from src.price import (
     Q96,
     parse_sqrt_x96,
@@ -22,6 +25,74 @@ from src.price import (
     tick_to_sqrt_x96,
 )
 from src.state import PoolState
+
+@dataclass
+class EnrichmentOptions:
+    combinatorial_deadlines: tuple[float, ...] = (20.0,)
+    combinatorial_repetitions: int = 3
+    analytical_repetitions: int = 3
+    run_analytical: bool = True
+    run_combinatorial: bool = True
+    deadline_only: bool = True
+
+    def __post_init__(self):
+        if not self.combinatorial_deadlines or any(x <= 0 for x in self.combinatorial_deadlines):
+            raise ValueError("Deadlines must be positive and nonempty")
+        if self.combinatorial_repetitions < 1 or self.analytical_repetitions < 1:
+            raise ValueError("Repetitions must be >= 1")
+
+
+@dataclass
+class EnrichmentOutput:
+    shared: pl.DataFrame
+    observed_jit: pl.DataFrame
+    analytical: pl.DataFrame
+    combinatorial: pl.DataFrame
+    segments: pl.DataFrame
+    sandwiches: pl.DataFrame
+    summary: pl.DataFrame
+
+
+@dataclass
+class _RunContext:
+    options: EnrichmentOptions
+    observed: list[dict] = field(default_factory=list)
+    analytical: list[dict] = field(default_factory=list)
+    combinatorial: list[dict] = field(default_factory=list)
+    summary: list[dict] = field(default_factory=list)
+
+
+def _frame(records: list[dict]) -> pl.DataFrame:
+    return pl.from_dicts(records, infer_schema_length=None) if records else pl.DataFrame()
+
+
+
+def _summarize_trials(trials: list[dict], method: str) -> dict:
+    """Aggregate valid final results without treating failed runs as zero utility."""
+    def stats(key: str, prefix: str) -> dict:
+        values = [float(row[key]) for row in trials if row.get(key) is not None
+                  and math.isfinite(float(row[key]))]
+        return {f"{prefix}_mean": mean(values) if values else None,
+                f"{prefix}_std": stdev(values) if len(values) > 1 else None,
+                f"{prefix}_n": len(values)}
+
+    first = trials[0]
+    output = {
+        "swap_id": first["swap_id"], "transaction_hash": first["transaction_hash"],
+        "block_number": first["block_number"], "method": method,
+        "config_id": first["config_id"],
+        "requested_runs": len(trials),
+        "valid_utility_runs": sum(row.get("utility_usd") is not None for row in trials),
+        "failed_runs": sum(row.get("status") in ("failed", "no_position") for row in trials),
+        "timed_out_runs": sum(row.get("timed_out") is True for row in trials),
+    }
+    if method == "combinatorial":
+        output["deadline_s"] = first["deadline_s"]
+    for col, prefix in (("utility_usd", "utility_usd"),
+                        ("total_elapsed_s", "runtime_s"),
+                        ("candidate_count", "candidate_count")):
+        output.update(stats(col, prefix))
+    return output
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Output record types (plain dicts for fast accumulation, then one bulk DataFrame)
@@ -76,6 +147,8 @@ def _empty_swap_record() -> dict:
         "jit_tick_lower": None,
         "jit_tick_upper": None,
         "jit_liquidity_usd": None,
+        "jit_liquidity_raw": None,
+        "burn_liquidity_raw": None,
         "initial_tick_price": None,
         "final_tick_price": None,
         "no_jit_final_sqrt_x96": None,
@@ -87,6 +160,43 @@ def _empty_swap_record() -> dict:
         "optimal_jit_liquidity": None,
         "optimal_utility_usd": None,
         "actual_utility_usd": None,
+        # Auditable observed / combinatorial / analytical evaluation snapshots.
+        "observed_initial_value_usd": None,
+        "observed_final_value_usd": None,
+        "observed_inventory_pnl_usd": None,
+        "observed_fees_usd": None,
+        "observed_initial_token0_amount": None,
+        "observed_initial_token1_amount": None,
+        "observed_final_token0_amount": None,
+        "observed_final_token1_amount": None,
+        "observed_simulation_final_sqrtPriceX96": None,
+        "observed_simulation_final_tick": None,
+        "observed_simulation_amount_in_raw": None,
+        "observed_simulation_amount_out_raw": None,
+        "comb_initial_value_usd": None,
+        "comb_final_value_usd": None,
+        "comb_inventory_pnl_usd": None,
+        "comb_fees_usd": None,
+        "comb_initial_token0_amount": None,
+        "comb_initial_token1_amount": None,
+        "comb_final_token0_amount": None,
+        "comb_final_token1_amount": None,
+        "comb_simulation_final_sqrtPriceX96": None,
+        "comb_simulation_final_tick": None,
+        "comb_simulation_amount_in_raw": None,
+        "comb_simulation_amount_out_raw": None,
+        "kh_initial_value_usd": None,
+        "kh_final_value_usd": None,
+        "kh_inventory_pnl_usd": None,
+        "kh_fees_usd": None,
+        "kh_initial_token0_amount": None,
+        "kh_initial_token1_amount": None,
+        "kh_final_token0_amount": None,
+        "kh_final_token1_amount": None,
+        "kh_simulation_final_sqrtPriceX96": None,
+        "kh_simulation_final_tick": None,
+        "kh_simulation_amount_in_raw": None,
+        "kh_simulation_amount_out_raw": None,
 
         "kh_range-0_tick_lower": None,
         "kh_range-0_tick_upper": None,
@@ -132,6 +242,7 @@ def _process_block(
     swap_records: list[dict],
     segment_records: list[dict],
     jit_records: list[dict],
+    context: _RunContext | None = None,
 ) -> None:
     # Pass 1: detect JIT sandwiches in this block
     jit_map: dict[str, JITSandwich] = detect_jit(rows)
@@ -161,7 +272,7 @@ def _process_block(
                 state.apply_burn(tl, tu, liq)
 
         elif event == "swap":
-            _handle_swap(row, state, cfg, jit_map, swap_records, segment_records)
+            _handle_swap(row, state, cfg, jit_map, swap_records, segment_records, context)
 
     # Emit JIT sandwich summary records (once per block after processing)
     emitted_mints: set[str] = set()
@@ -207,6 +318,7 @@ def _handle_swap(
     jit_map: dict[str, JITSandwich],
     swap_records: list[dict],
     segment_records: list[dict],
+    context: _RunContext | None = None,
 ) -> None:
     initial_tick = state.tick
     initial_sqrt = state.sqrt_x96
@@ -335,7 +447,7 @@ def _handle_swap(
         passive_liq_weighted = float(total_liq - jit_liq_at_start)
         jit_fraction = jit_liq_at_start / total_liq if total_liq else 0.0
 
-    # RQ1 audited fee path. This does not assert realized LP fee revenue.
+    # Audited fee path. This does not assert realized LP fee revenue.
     # For unsupported swaps retain the previous modeled figures *only* with
     # an explicit unvalidated status, preventing silent scientific claims.
     legacy_fees_to_jit_usd = fees_to_jit
@@ -462,17 +574,144 @@ def _handle_swap(
             budget=jit_liq_usd or 0.0
         )
         
-        opt = run_simulation_optimizer(**opt_args, time_constrain=20, comb_tick_spacing=comb_tick_spacing)
-        kh = run_analytical_optimizer(**opt_args)
+        settings = context.options if context is not None else EnrichmentOptions(
+            combinatorial_repetitions=1
+        )
+        observed = evaluate_observed_jit(**opt_args)
+        observed_score = observed.get("utility_usd")
+        if context is not None:
+            context.observed.append({
+                "transaction_hash": row["transaction_hash"],
+                "swap_id": f"{row['transaction_hash']}:{int(row['log_index'])}",
+                "block_number": int(row["block_number"]),
+                "jit_type": jit.jit_type, "jit_owner": jit.owner,
+                "jit_mint_tx": jit.mint_tx, "jit_burn_tx": jit.burn_tx,
+                "fees_to_jit_attributed_usd": fees_to_jit,
+                "fees_to_passive_attributed_usd": fees_to_passive,
+                "jit_fraction_weighted": jit_fraction,
+                "tick_lower": jit.tick_lower, "tick_upper": jit.tick_upper,
+                "tick_width": (jit.tick_upper - jit.tick_lower) // cfg.tick_spacing,
+                "liquidity_raw": str(jit.jit_liquidity),
+                "jit_liquidity_raw": str(jit.jit_liquidity),
+                "burn_liquidity_raw": str(jit.burn_liquidity),
+                "budget_usd": jit_liq_usd,
+                **observed,
+            })
+
+        kh = None
+        if settings.run_analytical:
+            analytical_trials = []
+            for run_index in range(1, settings.analytical_repetitions + 1):
+                result = run_analytical_optimizer(**opt_args)
+                if kh is None:
+                    kh = result  # legacy return path, independent of run-level datasets
+                ranges = []
+                if result:
+                    for idx in (0, 1):
+                        lower = result.get(f"kh_range-{idx}_tick_lower")
+                        upper = result.get(f"kh_range-{idx}_tick_upper")
+                        if lower is not None and upper is not None:
+                            ranges.append({"tick_lower": lower, "tick_upper": upper,
+                                           "liquidity_raw": result.get(f"kh_range-{idx}_jit_liquidity")})
+                trial = {
+                    "transaction_hash": row["transaction_hash"],
+                    "swap_id": f"{row['transaction_hash']}:{int(row['log_index'])}",
+                    "block_number": int(row["block_number"]),
+                    "config_id": "analytical:default", "run_index": run_index,
+                    "status": "completed" if result else "failed",
+                    "budget_usd": jit_liq_usd,
+                    "range_count": len(ranges),
+                    "tick_width_total": sum((rg["tick_upper"]-rg["tick_lower"]) // cfg.tick_spacing for rg in ranges),
+                    "ranges": json.dumps(ranges),
+                    "jit_liquidity_raw": str(jit.jit_liquidity),
+                    "burn_liquidity_raw": str(jit.burn_liquidity),
+                    "utility_usd": result.get("kh_optimal_utility_usd") if result else None,
+                    "selection_elapsed_s": result.get("kh_selection_elapsed_s") if result else None,
+                    "total_elapsed_s": result.get("kh_total_elapsed_s") if result else None,
+                    "candidate_pairs": result.get("kh_candidate_pairs") if result else None,
+                    **(result.get("utility_components", {}) if result else {}),
+                }
+                analytical_trials.append(trial)
+                if context is not None:
+                    context.analytical.append(trial)
+            if context is not None:
+                context.summary.append(_summarize_trials(analytical_trials, "analytical"))
+
+        opt = None
+        if settings.run_combinatorial:
+            for deadline in settings.combinatorial_deadlines:
+                config_id = f"combinatorial:deadline={deadline:g}:spacing={comb_tick_spacing}:cap={not settings.deadline_only}"
+                trial_rows = []
+                for run_index in range(1, settings.combinatorial_repetitions + 1):
+                    result = run_simulation_optimizer(
+                        **opt_args, time_constrain=deadline,
+                        comb_tick_spacing=comb_tick_spacing,
+                        deadline_only=settings.deadline_only,
+                    )
+                    if opt is None:
+                        opt = result  # legacy return path
+                    trial = {
+                        "transaction_hash": row["transaction_hash"],
+                        "swap_id": f"{row['transaction_hash']}:{int(row['log_index'])}",
+                        "block_number": int(row["block_number"]),
+                        "config_id": config_id, "run_index": run_index,
+                        "record_type": "final", "deadline_s": deadline,
+                        "budget_usd": jit_liq_usd,
+                        "jit_liquidity_raw": str(jit.jit_liquidity),
+                        "burn_liquidity_raw": str(jit.burn_liquidity),
+                        "status": result.get("comb_status", "failed") if result else "failed",
+                        "utility_usd": result.get("optimal_utility_usd") if result else None,
+                        "tick_lower": result.get("optimal_tick_lower") if result else None,
+                        "tick_upper": result.get("optimal_tick_upper") if result else None,
+                        "tick_width": (result["optimal_tick_upper"] - result["optimal_tick_lower"]) // cfg.tick_spacing
+                                      if result and result.get("optimal_tick_lower") is not None and result.get("optimal_tick_upper") is not None else None,
+                        "liquidity_raw": result.get("optimal_jit_liquidity") if result else None,
+                        "candidate_count": result.get("comb_candidate_count") if result else None,
+                        "search_space_size": result.get("comb_search_space_size") if result else None,
+                        "selection_elapsed_s": result.get("comb_selection_elapsed_s") if result else None,
+                        "total_elapsed_s": result.get("comb_total_elapsed_s") if result else None,
+                        "elapsed_s": result.get("comb_elapsed_s") if result else None,
+                        "timed_out": result.get("comb_timed_out") if result else None,
+                        "truncated": result.get("comb_truncated") if result else None,
+                        **(result.get("utility_components", {}) if result else {}),
+                    }
+                    trial_rows.append(trial)
+                    if context is not None:
+                        # Store history in the same dataset. Improvements and the terminal
+                        # snapshot have identical run/config identifiers.
+                        for point in (result or {}).get("comb_search_history", []):
+                            if point.get("candidate_count", 0) == 0:
+                                continue  # implicit no-participation baseline
+                            history_row = {
+                                "transaction_hash": row["transaction_hash"],
+                                "swap_id": trial["swap_id"],
+                                "block_number": trial["block_number"],
+                                "config_id": config_id, "run_index": run_index,
+                                "record_type": "improvement", "deadline_s": deadline,
+                                "budget_usd": jit_liq_usd,
+                                "elapsed_s": point.get("elapsed_s"),
+                                "candidate_count": point.get("candidate_count"),
+                                "utility_usd": point.get("best_utility_usd"),
+                                "tick_lower": point.get("tick_lower"),
+                                "tick_upper": point.get("tick_upper"),
+                                "tick_width": ((point["tick_upper"]-point["tick_lower"]) // cfg.tick_spacing
+                                               if point.get("tick_lower") is not None and point.get("tick_upper") is not None else None),
+                            }
+                            context.combinatorial.append(history_row)
+                        context.combinatorial.append(trial)
+                if context is not None:
+                    context.summary.append(_summarize_trials(trial_rows, "combinatorial"))
 
     else:
         no_jit_sqrt_str = no_jit_price = no_jit_tick = no_jit_impact = None
         opt = None
         kh = None
+        observed_score = None
         
     rec = _empty_swap_record()
     rec.update(
         {
+            "swap_id": f"{row['transaction_hash']}:{int(row['log_index'])}",
             "block_number": int(row["block_number"]),
             "timestamp": row.get("timestamp"),
             "transaction_hash": row["transaction_hash"],
@@ -505,7 +744,7 @@ def _handle_swap(
             "total_fees_usd": total_fees,
             "fees_to_jit_usd": fees_to_jit,
             "fees_to_passive_usd": fees_to_passive,
-            "fee_model_version": "RQ1_integer_one_range_v1" if audited_fee else "legacy_unvalidated" if jit else None,
+            "fee_model_version": "integer_one_range_v1" if audited_fee else "legacy_unvalidated" if jit else None,
             "fee_model_status": fee_status,
             "legacy_fees_to_jit_usd": legacy_fees_to_jit_usd if jit else None,
             "legacy_total_fees_usd": legacy_total_fees_usd if jit else None,
@@ -519,6 +758,8 @@ def _handle_swap(
             "jit_tick_lower": jit.tick_lower if jit else None,
             "jit_tick_upper": jit.tick_upper if jit else None,
             "jit_liquidity_usd": jit_liq_usd,
+            "jit_liquidity_raw": str(jit.jit_liquidity) if jit else None,
+            "burn_liquidity_raw": str(jit.burn_liquidity) if jit else None,
             "initial_tick_price": initial_tick_price,
             "final_tick_price": final_tick_price,
             "no_jit_final_sqrt_x96": no_jit_sqrt_str,
@@ -529,7 +770,22 @@ def _handle_swap(
             "optimal_tick_upper": opt["optimal_tick_upper"] if opt else None,
             "optimal_jit_liquidity": opt["optimal_jit_liquidity"] if opt else None,
             "optimal_utility_usd": opt["optimal_utility_usd"] if opt else None,
-            "actual_utility_usd": opt["actual_utility_usd"] if opt else None,
+            "actual_utility_usd": observed_score,
+            **{
+                f"{prefix}_{key}": data.get(key) if data else None
+                for prefix, data in (
+                    ("observed", observed if jit else None),
+                    ("comb", opt.get("utility_components") if opt else None),
+                    ("kh", kh.get("utility_components") if kh else None),
+                )
+                for key in (
+                    "initial_value_usd", "final_value_usd", "inventory_pnl_usd", "fees_usd",
+                    "initial_token0_amount", "initial_token1_amount",
+                    "final_token0_amount", "final_token1_amount",
+                    "simulation_final_sqrtPriceX96", "simulation_final_tick",
+                    "simulation_amount_in_raw", "simulation_amount_out_raw",
+                )
+            },
             
             "kh_range-0_tick_lower": kh["kh_range-0_tick_lower"] if kh else None,
             "kh_range-0_tick_upper": kh["kh_range-0_tick_upper"] if kh else None,
@@ -540,7 +796,7 @@ def _handle_swap(
             "kh_range-1_jit_liquidity": kh["kh_range-1_jit_liquidity"] if kh else None,
             
             "kh_optimal_utility_usd": kh["kh_optimal_utility_usd"] if kh else None,
-            "kh_actual_utility_usd": kh["kh_actual_utility_usd"] if kh else None,
+            "kh_actual_utility_usd": observed_score if kh else None,
 
             "comb_ts_mult": comb_ts_mult if jit else None,
             "comb_status": (opt.get("comb_status") if opt else ("failed" if jit else None)),
@@ -830,7 +1086,7 @@ def _simulate_without_jit(
 
 
 def enrich_pool(
-    df: pl.DataFrame, cfg: PoolConfig
+    df: pl.DataFrame, cfg: PoolConfig, *, context: _RunContext | None = None
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Process all events for one pool.
@@ -861,6 +1117,7 @@ def enrich_pool(
             swap_records=swap_records,
             segment_records=segment_records,
             jit_records=jit_records,
+            context=context,
         )
 
     return (
@@ -909,3 +1166,22 @@ def _int(v) -> int | None:
 
 def _int_liq(v) -> int:
     return _parse_integer_exact(v) or 0
+
+
+def enrich_pool_datasets(
+    df: pl.DataFrame, cfg: PoolConfig, options: EnrichmentOptions | None = None
+) -> EnrichmentOutput:
+    """Run once through on-chain events, persist strategy-specific experimental rows."""
+    context = _RunContext(options or EnrichmentOptions())
+    swaps, segments, sandwiches = enrich_pool(df, cfg, context=context)
+    observed_cols = {"jit_type", "jit_mint_tx", "jit_burn_tx", "jit_owner",
+        "jit_tick_lower", "jit_tick_upper", "jit_liquidity_usd",
+        "jit_liquidity_raw", "burn_liquidity_raw",
+        "fees_to_jit_usd", "fees_to_passive_usd", "jit_fraction_weighted"}
+    optimization_cols = {"actual_utility_usd"}
+    optimization_cols.update(c for c in swaps.columns if c.startswith(("observed_", "comb_", "kh_")))
+    optimization_cols.update(c for c in swaps.columns if c.startswith(("optimal_", "kh_", "comb_")))
+    shared = swaps.drop([c for c in swaps.columns if c in observed_cols or c in optimization_cols])
+    return EnrichmentOutput(shared=shared, observed_jit=_frame(context.observed),
+        analytical=_frame(context.analytical), combinatorial=_frame(context.combinatorial),
+        segments=segments, sandwiches=sandwiches, summary=_frame(context.summary))
