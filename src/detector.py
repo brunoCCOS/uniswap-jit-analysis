@@ -104,11 +104,28 @@ def detect_jit(rows: list[dict]) -> dict[str, JITSandwich]:
     return result
 
 
-def _int(v) -> int | None:
-    if v is None:
+def _parse_integer_exact(value) -> int | None:
+    """Parse integer event fields without binary64 rounding.
+
+    The loader supplies liquidity as text. Reject unsafe floating-point
+    liquidity rather than silently changing an on-chain uint128 value.
+    """
+    from decimal import Decimal, InvalidOperation
+    if value is None or value == "":
         return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer() or abs(value) > 2**53:
+            raise ValueError("Unsafe floating-point event integer; load as string")
+        return int(value)
     try:
-        f = float(v)
-        return int(f)
-    except (ValueError, TypeError):
-        return None
+        n = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid event integer {value!r}") from exc
+    if not n.is_finite() or n != n.to_integral_value():
+        raise ValueError(f"Non-integral event integer {value!r}")
+    return int(n)
+
+def _int(v) -> int | None:
+    return _parse_integer_exact(v)

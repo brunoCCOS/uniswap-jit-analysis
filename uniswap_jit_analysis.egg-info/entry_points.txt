@@ -1,0 +1,2 @@
+[console_scripts]
+jit-process = scripts.process:main
