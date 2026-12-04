@@ -173,7 +173,7 @@ def _build_jit_objects(
     p0: float,
     p1: float,
     active_liq_start: int,
-) -> tuple[Utility, float, float]:
+) -> tuple[Utility, Decimal]:
     """
     Construct the cross-repo Swap + Utility objects with proper unit scaling.
 
@@ -340,13 +340,18 @@ def run_analytical_optimizer(
     amount_in_raw: float,
     no_jit_final_tick: int,
     budget: float,
+    psi: float = 1.0,
 ) -> dict | None:
     """
     Analytical (closed-form Lemma 5.1/5.2) optimizer.
 
     Returns a dict with keys matching the enricher's `kh_*` columns plus
-    `kh_actual_utility_usd`.  Returns None on any error.
+    `kh_actual_utility_usd`. Unsupported concave cases return a status/reason;
+    other errors return None.
     """
+    if not math.isfinite(psi) or not 0 < psi <= 1:
+        raise ValueError("psi must satisfy 0 < psi <= 1")
+    psi = 1.0 if math.isclose(psi, 1.0) else float(psi)
     t_total_start = time.perf_counter()
     t_total_cpu_start = time.process_time()
     try:
@@ -355,12 +360,12 @@ def run_analytical_optimizer(
         )
         t_selection_start = time.perf_counter()
         t_selection_cpu_start = time.process_time()
-        results = utility.optimize(budget, method="analytical")
+        results = utility.optimize(budget, method="analytical", psi=psi)
         selection_elapsed_s = time.perf_counter() - t_selection_start
         selection_cpu_s = time.process_time() - t_selection_cpu_start
         # An empty KH allocation is a valid no-liquidity decision, not a failure.
         # Preserve it as a zero-utility observation with timing metadata.
-        components = utility.positions_utility_components(results) if results else {"utility_usd": 0.0, "fees_usd": 0.0, "inventory_pnl_usd": 0.0, "initial_value_usd": 0.0, "final_value_usd": 0.0}
+        components = utility.positions_utility_components(results, psi=psi) if results else {"utility_usd": 0.0, "fees_usd": 0.0, "inventory_pnl_usd": 0.0, "initial_value_usd": 0.0, "final_value_usd": 0.0}
         optimal_util = components["utility_usd"]
 
         output = {
@@ -379,7 +384,8 @@ def run_analytical_optimizer(
             "kh_selection_cpu_s": selection_cpu_s,
             "kh_selection_utility_analytical_usd": (utility.last_analytical_metadata or {}).get("analytical_selection_utility_usd"),
             "kh_selection_score_status": (utility.last_analytical_metadata or {}).get("analytical_score_status"),
-            "kh_selection_model": "KH_closed_form",
+            "kh_selection_model": (utility.last_analytical_metadata or {}).get("selection_model", "KH_closed_form"),
+            "psi": psi,
             "kh_candidate_pairs": (utility.last_analytical_metadata or {}).get("candidate_pairs"),
             "kh_total_elapsed_s": time.perf_counter() - t_total_start,
             "kh_total_cpu_s": time.process_time() - t_total_cpu_start,
@@ -398,6 +404,11 @@ def run_analytical_optimizer(
         })
             
         return output
+    except NotImplementedError as exc:
+        if psi < 1 and str(exc) in ("psi < 1 requires a fully contained single atomic range", "psi < 1: multi-range optimization is not implemented"):
+            return {"status": "unsupported", "reason": str(exc), "psi": psi}
+        _LOG.exception("Analytical optimizer failed")
+        return None
     except Exception:
         _LOG.exception("Analytical optimizer failed")
         return None

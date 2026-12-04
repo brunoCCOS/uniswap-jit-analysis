@@ -34,8 +34,12 @@ class EnrichmentOptions:
     run_analytical: bool = True
     run_combinatorial: bool = True
     deadline_only: bool = True
+    analytical_psis: tuple[float, ...] = (1.0,)
 
     def __post_init__(self):
+        if not self.analytical_psis or any(not math.isfinite(x) or not 0 < x <= 1 for x in self.analytical_psis):
+            raise ValueError("Psi values must satisfy 0 < psi <= 1")
+        self.analytical_psis = tuple(dict.fromkeys(1.0 if math.isclose(x, 1.0) else float(x) for x in self.analytical_psis))
         if not self.combinatorial_deadlines or any(x <= 0 for x in self.combinatorial_deadlines):
             raise ValueError("Deadlines must be positive and nonempty")
         if self.combinatorial_repetitions < 1 or self.analytical_repetitions < 1:
@@ -88,6 +92,9 @@ def _summarize_trials(trials: list[dict], method: str) -> dict:
     }
     if method == "combinatorial":
         output["deadline_s"] = first["deadline_s"]
+    else:
+        output["psi"] = first["psi"]
+        output["unsupported_runs"] = sum(row.get("status") == "unsupported" for row in trials)
     for col, prefix in (("utility_usd", "utility_usd"),
                         ("total_elapsed_s", "runtime_s"),
                          ("selection_cpu_s", "selection_cpu_s"),
@@ -606,44 +613,52 @@ def _handle_swap(
 
         kh = None
         if settings.run_analytical:
-            analytical_trials = []
-            for run_index in range(1, settings.analytical_repetitions + 1):
-                result = run_analytical_optimizer(**opt_args)
-                if kh is None:
-                    kh = result  # legacy return path, independent of run-level datasets
-                ranges = []
-                if result:
-                    for idx in (0, 1):
-                        lower = result.get(f"kh_range-{idx}_tick_lower")
-                        upper = result.get(f"kh_range-{idx}_tick_upper")
-                        if lower is not None and upper is not None:
-                            ranges.append({"tick_lower": lower, "tick_upper": upper,
-                                           "liquidity_raw": result.get(f"kh_range-{idx}_jit_liquidity")})
-                trial = {
-                    "transaction_hash": row["transaction_hash"],
-                    "swap_id": f"{row['transaction_hash']}:{int(row['log_index'])}",
-                    "block_number": int(row["block_number"]),
-                    "config_id": "analytical:default", "run_index": run_index,
-                    "status": "completed" if result else "failed",
-                    "budget_usd": jit_liq_usd,
-                    "range_count": len(ranges),
-                    "tick_width_total": sum((rg["tick_upper"]-rg["tick_lower"]) // cfg.tick_spacing for rg in ranges),
-                    "ranges": json.dumps(ranges),
-                    "jit_liquidity_raw": str(jit.jit_liquidity),
-                    "burn_liquidity_raw": str(jit.burn_liquidity),
-                    "utility_usd": result.get("kh_optimal_utility_usd") if result else None,
-                    "selection_elapsed_s": result.get("kh_selection_elapsed_s") if result else None,
-                    "selection_cpu_s": result.get("kh_selection_cpu_s") if result else None,
-                    "total_elapsed_s": result.get("kh_total_elapsed_s") if result else None,
-                    "total_cpu_s": result.get("kh_total_cpu_s") if result else None,
-                    "candidate_pairs": result.get("kh_candidate_pairs") if result else None,
-                    **(result.get("utility_components", {}) if result else {}),
-                }
-                analytical_trials.append(trial)
+            for psi in settings.analytical_psis:
+                config_id = f"analytical:psi={psi!r}"
+                analytical_trials = []
+                for run_index in range(1, settings.analytical_repetitions + 1):
+                    result = run_analytical_optimizer(**opt_args, psi=psi)
+                    unsupported = bool(result and result.get("status") == "unsupported")
+                    reason = result.get("reason") if unsupported else None
+                    if unsupported:
+                        result = None
+                    if kh is None and psi == 1.0:
+                        kh = result  # legacy return path, independent of run-level datasets
+                    ranges = []
+                    if result:
+                        for idx in (0, 1):
+                            lower = result.get(f"kh_range-{idx}_tick_lower")
+                            upper = result.get(f"kh_range-{idx}_tick_upper")
+                            if lower is not None and upper is not None:
+                                ranges.append({"tick_lower": lower, "tick_upper": upper,
+                                               "liquidity_raw": result.get(f"kh_range-{idx}_jit_liquidity")})
+                    trial = {
+                        "transaction_hash": row["transaction_hash"],
+                        "swap_id": f"{row['transaction_hash']}:{int(row['log_index'])}",
+                        "block_number": int(row["block_number"]),
+                        "config_id": config_id, "psi": psi, "run_index": run_index,
+                        "status": "unsupported" if unsupported else ("completed" if result else "failed"),
+                        "reason": reason,
+                        "selection_model": result.get("kh_selection_model") if result else None,
+                        "budget_usd": jit_liq_usd,
+                        "range_count": len(ranges) if result else None,
+                        "tick_width_total": sum((rg["tick_upper"]-rg["tick_lower"]) // cfg.tick_spacing for rg in ranges) if result else None,
+                        "ranges": json.dumps(ranges) if result else None,
+                        "jit_liquidity_raw": str(jit.jit_liquidity),
+                        "burn_liquidity_raw": str(jit.burn_liquidity),
+                        "utility_usd": result.get("kh_optimal_utility_usd") if result else None,
+                        "selection_elapsed_s": result.get("kh_selection_elapsed_s") if result else None,
+                        "selection_cpu_s": result.get("kh_selection_cpu_s") if result else None,
+                        "total_elapsed_s": result.get("kh_total_elapsed_s") if result else None,
+                        "total_cpu_s": result.get("kh_total_cpu_s") if result else None,
+                        "candidate_pairs": result.get("kh_candidate_pairs") if result else None,
+                        **(result.get("utility_components", {}) if result else {}),
+                    }
+                    analytical_trials.append(trial)
+                    if context is not None:
+                        context.analytical.append(trial)
                 if context is not None:
-                    context.analytical.append(trial)
-            if context is not None:
-                context.summary.append(_summarize_trials(analytical_trials, "analytical"))
+                    context.summary.append(_summarize_trials(analytical_trials, "analytical"))
 
         opt = None
         if settings.run_combinatorial:

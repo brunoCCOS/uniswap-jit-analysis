@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -64,6 +65,7 @@ def run_pool(cfg: PoolConfig, options: EnrichmentOptions | None = None, output_r
         "elapsed_s": round(elapsed, 1),
         "experiment_config": {
             "deadlines_s": list(options.combinatorial_deadlines),
+            "analytical_psis": list(options.analytical_psis),
             "analytical_repetitions": options.analytical_repetitions,
             "combinatorial_repetitions": options.combinatorial_repetitions,
             "run_analytical": options.run_analytical,
@@ -93,12 +95,23 @@ def _parse_deadlines(raw: str) -> tuple[float, ...]:
     return values
 
 
+def _parse_psis(raw: str) -> tuple[float, ...]:
+    try:
+        values = tuple(float(value.strip()) for value in raw.split(","))
+    except ValueError as exc:
+        raise click.BadParameter("Use comma-separated numbers, e.g. 0.2,0.5,1") from exc
+    if not values or any(not math.isfinite(v) or not 0 < v <= 1 for v in values):
+        raise click.BadParameter("Psi values must satisfy 0 < psi <= 1")
+    return tuple(dict.fromkeys(1.0 if math.isclose(v, 1.0) else v for v in values))
+
+
 @click.command()
 @click.argument("pool_id", required=False)
 @click.option("--all", "process_all", is_flag=True, help="Process all pools.")
 @click.option("--parallel", is_flag=True, help="Parallelize pools (with --all).")
 @click.option("--deadlines", default=None, help="Comma-separated combinatorial deadlines in seconds; e.g. 3,10,20.")
 @click.option("--combinatorial-runs", "combinatorial_runs", type=click.IntRange(min=1), default=None, help="Repeated combinatorial runs per deadline.")
+@click.option("--psi", "--psis", default=None, help="Comma-separated analytical fee-sharing exponents; e.g. 0.2,0.5,1 (default: 1).")
 @click.option("--analytical-runs", "analytical_runs", type=click.IntRange(min=1), default=None, help="Repeated analytical runs.")
 @click.option("--analytical/--no-analytical", default=None, help="Enable/disable analytical optimizer.")
 @click.option("--combinatorial/--no-combinatorial", default=None, help="Enable/disable combinatorial optimizer.")
@@ -106,7 +119,7 @@ def _parse_deadlines(raw: str) -> tuple[float, ...]:
 @click.option("--data-root", type=click.Path(file_okay=False, path_type=Path), default=None, help="Root directory of raw pool CSV folders.")
 @click.option("--output-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Root directory for generated Parquet datasets.")
 @click.option("--interactive/--no-interactive", default=None, help="Guided prompts, or defaults for missing values.")
-def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str | None,
+def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str | None, psi: str | None,
          combinatorial_runs: int | None, analytical_runs: int | None, analytical: bool | None, combinatorial: bool | None,
          deadline_only: bool | None, data_root: Path | None, output_dir: Path | None,
          interactive: bool | None) -> None:
@@ -139,6 +152,8 @@ def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str 
             analytical_runs = click.prompt("Analytical runs", default=3, type=click.IntRange(min=1))
         if analytical is None:
             analytical = _prompt_bool("Run analytical optimizer?", True)
+        if analytical and psi is None:
+            psi = click.prompt("Analytical psi values (comma-separated)", default="1")
         if combinatorial is None:
             combinatorial = _prompt_bool("Run combinatorial optimizer?", True)
         if deadline_only is None:
@@ -149,6 +164,7 @@ def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str 
 
     options = EnrichmentOptions(
         combinatorial_deadlines=_parse_deadlines(deadlines or "20"),
+        analytical_psis=_parse_psis(psi if psi is not None else "1"),
         combinatorial_repetitions=combinatorial_runs or 3,
         analytical_repetitions=analytical_runs or 3,
         run_analytical=True if analytical is None else analytical,
