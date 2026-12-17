@@ -391,7 +391,10 @@ def run_analytical_optimizer(
             "kh_total_cpu_s": time.process_time() - t_total_cpu_start,
         }
 
+        output["kh_ranges"] = []
+        output["kh_metadata"] = utility.last_analytical_metadata or {}
         for i, position in enumerate(results):
+            output["kh_ranges"].append({"tick_lower": position.lower_tick, "tick_upper": position.upper_tick, "liquidity_raw": float(Decimal(str(position.liq)) * Decimal(str(liq_scale)))})
             output.update({
                 f"kh_range-{i}_tick_lower": position.lower_tick,
                 f"kh_range-{i}_tick_upper": position.upper_tick,

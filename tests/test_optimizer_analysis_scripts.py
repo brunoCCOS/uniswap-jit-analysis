@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parents[1] / 'scripts' / 'analysis' / 'compare_optimizer_performance.py'
-spec=importlib.util.spec_from_file_location('compare_optimizer_performance',SOURCE)
+SOURCE = Path(__file__).resolve().parents[1] / 'scripts' / 'analysis' / 'compare_optimizer_runtime.py'
+spec=importlib.util.spec_from_file_location('compare_optimizer_runtime',SOURCE)
 mod=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 

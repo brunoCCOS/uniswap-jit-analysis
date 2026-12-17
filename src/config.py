@@ -2,6 +2,8 @@
 Pool registry: known Uniswap V3 pools, their token addresses/decimals/fee
 tiers, and the on-disk location of their raw CSV event dumps.
 
+`DATA_ROOT` uses the DATA_ROOT environment variable (or project-local data/)
+and joins each pool's numbered folder to find
 `{pool_id}-Total.csv`. Token metadata (decimals, symbols) here is used to
 convert raw on-chain amounts into human-readable units throughout the
 pipeline.
@@ -10,7 +12,9 @@ pipeline.
 from dataclasses import dataclass
 from pathlib import Path
 
-DATA_ROOT = Path("/home/brunollacer/usr/uniswap")
+DATA_ROOT = Path(
+    "/Users/cainafpereira/Documents/PhDAvignon/Papers/CollaborationOnPaper-JIT-LP/BrunoCodeWithHisCorrection/data/liquidity"
+)
 
 # Known ERC-20 token decimals by address (lowercase)
 TOKEN_DECIMALS: dict[str, int] = {

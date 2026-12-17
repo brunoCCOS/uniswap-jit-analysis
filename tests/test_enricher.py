@@ -3,6 +3,7 @@
 from src.config import PoolConfig
 from src.enricher import _handle_swap, _walk_segments, enrich_pool
 from src.price import tick_to_sqrt_x96
+from src.loader import CSV_SCHEMA_OVERRIDES
 from src.state import PoolState
 
 import polars as pl
@@ -38,8 +39,8 @@ def _swap_row(
     tick: int = 200000,
     sqrt_x96: int | None = None,
     liq: int = 1_000_000,
-    a0: float = -1_000_000_000.0,  # USDC out (negative)
-    a1: float = 1_000_000_000_000_000_000.0,  # WETH in (positive)
+    a0: int = -1_000_000_000,  # USDC out (negative)
+    a1: int = 1_000_000_000_000_000_000,  # WETH in (positive)
     p0: float = 1.0,
     p1: float = 2000.0,
 ) -> dict:
@@ -52,11 +53,11 @@ def _swap_row(
         "sender_address": "0xSENDER",
         "recipient_address": "0xRECIP",
         "txFrom": "0xFROM",
-        "amount0": a0,
-        "amount1": a1,
+        "amount0": str(a0),
+        "amount1": str(a1),
         "token0_price_usd": p0,
         "token1_price_usd": p1,
-        "liquidity": float(liq),
+        "liquidity": str(liq),
         "sqrtPriceX96": str(sqrt_x96 or tick_to_sqrt_x96(tick)),
         "tick": float(tick),
         "tickLower": None,
@@ -157,8 +158,8 @@ class TestVolume:
         # a1 = -500_000_000_000_000_000 WETH_smallest (output, negative)
         row = _swap_row(
             tick=195360,
-            a0=1_000_000_000.0,
-            a1=-500_000_000_000_000_000.0,
+            a0=1_000_000_000,
+            a1=-500_000_000_000_000_000,
             p0=1.0,
             p1=2000.0,
         )
@@ -176,8 +177,8 @@ class TestVolume:
         row = _swap_row(
             tick=195300,
             sqrt_x96=tick_to_sqrt_x96(195240),
-            a0=-999_000_000.0,
-            a1=1_000_000_000_000_000.0,
+            a0=-999_000_000,
+            a1=1_000_000_000_000_000,
             p0=1.0,
             p1=2000.0,
         )
@@ -190,7 +191,7 @@ class TestVolume:
         """Degenerate case: a0 <= 0 and a1 <= 0 → volume = 0."""
         cfg = _usdc_weth_cfg()
         state = _state_at(tick=195300, liq=1_000_000)
-        row = _swap_row(tick=195300, a0=-100.0, a1=-100.0)
+        row = _swap_row(tick=195300, a0=-100, a1=-100)
         swap_records: list[dict] = []
         _handle_swap(row, state, cfg, {}, swap_records, [])
         assert swap_records[0]["volume_usd"] == 0.0
@@ -204,7 +205,7 @@ class TestFees:
         """total_fees_usd = volume_usd * fee_rate (0.3% for this pool)."""
         cfg = _usdc_weth_cfg()  # fee_millionths=3000 → 0.3%
         state = _state_at(tick=195300, liq=1_000_000)
-        row = _swap_row(tick=195360, a0=1_000_000_000.0, a1=-5e17, p0=1.0, p1=2000.0)
+        row = _swap_row(tick=195360, a0=1_000_000_000, a1=-500_000_000_000_000_000, p0=1.0, p1=2000.0)
         swap_records: list[dict] = []
         _handle_swap(row, state, cfg, {}, swap_records, [])
         rec = swap_records[0]
@@ -215,7 +216,7 @@ class TestFees:
         """fees_to_jit + fees_to_passive = total_fees (no leakage)."""
         cfg = _usdc_weth_cfg()
         state = _state_at(tick=195300, liq=1_000_000)
-        row = _swap_row(tick=195360, a0=1_000_000_000.0, a1=-5e17)
+        row = _swap_row(tick=195360, a0=1_000_000_000, a1=-500_000_000_000_000_000)
         swap_records: list[dict] = []
         _handle_swap(row, state, cfg, {}, swap_records, [])
         rec = swap_records[0]
@@ -232,7 +233,7 @@ class TestFees:
         """Without a JIT sandwich, all fees go to passive LPs."""
         cfg = _usdc_weth_cfg()
         state = _state_at(tick=195300, liq=1_000_000)
-        row = _swap_row(tick=195360, a0=1_000_000_000.0, a1=-5e17)
+        row = _swap_row(tick=195360, a0=1_000_000_000, a1=-500_000_000_000_000_000)
         swap_records: list[dict] = []
         _handle_swap(row, state, cfg, {}, swap_records, [])
         rec = swap_records[0]
@@ -409,7 +410,7 @@ class TestWalkSegments:
 
 class TestEnrichPool:
     def _make_df(self, rows: list[dict]) -> pl.DataFrame:
-        return pl.DataFrame(rows, infer_schema_length=None)
+        return pl.DataFrame(rows, schema_overrides=CSV_SCHEMA_OVERRIDES, infer_schema_length=None)
 
     def _base_rows(self) -> list[dict]:
         """Minimal valid event sequence: initialize → mint → swap → burn."""
@@ -451,7 +452,7 @@ class TestEnrichPool:
                 "token0_price_usd": None,
                 "amount1": None,
                 "token1_price_usd": None,
-                "liquidity": 2_000_000.0,
+                "liquidity": 2_000_000,
                 "sqrtPriceX96": None,
                 "tick": None,
                 "tickLower": 195240.0,
@@ -468,11 +469,11 @@ class TestEnrichPool:
                 "sender_address": "0xSENDER",
                 "recipient_address": "0xRECIP",
                 "txFrom": "0xFROM",
-                "amount0": 1_000_000_000.0,
+                "amount0": 1_000_000_000,
                 "token0_price_usd": 1.0,
-                "amount1": -5e17,
+                "amount1": -500_000_000_000_000_000,
                 "token1_price_usd": 2000.0,
-                "liquidity": 2_000_000.0,
+                "liquidity": 2_000_000,
                 "sqrtPriceX96": str(tick_to_sqrt_x96(195360)),
                 "tick": 195360.0,
                 "tickLower": None,
@@ -535,7 +536,7 @@ class TestEnrichPool:
                 "token0_price_usd": None,
                 "amount1": None,
                 "token1_price_usd": None,
-                "liquidity": 500_000.0,
+                "liquidity": 500_000,
                 "sqrtPriceX96": None,
                 "tick": None,
                 "tickLower": 195240.0,
@@ -552,11 +553,11 @@ class TestEnrichPool:
                 "sender_address": "0xSENDER",
                 "recipient_address": "0xRECIP",
                 "txFrom": "0xFROM",
-                "amount0": 500_000_000.0,
+                "amount0": 500_000_000,
                 "token0_price_usd": 1.0,
-                "amount1": -2e17,
+                "amount1": -200_000_000_000_000_000,
                 "token1_price_usd": 2000.0,
-                "liquidity": 2_500_000.0,
+                "liquidity": 2_500_000,
                 "sqrtPriceX96": str(sqrt_final),
                 "tick": 195360.0,
                 "tickLower": None,
@@ -577,7 +578,7 @@ class TestEnrichPool:
                 "token0_price_usd": None,
                 "amount1": None,
                 "token1_price_usd": None,
-                "liquidity": 500_000.0,
+                "liquidity": 500_000,
                 "sqrtPriceX96": None,
                 "tick": None,
                 "tickLower": 195240.0,
