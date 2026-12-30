@@ -28,6 +28,8 @@ import polars as pl
 import hashlib
 import os
 import tempfile
+
+from src.enricher import run_search_history
 from src.loader import load_events
 
 OUTPUT_ROOT = Path(__file__).parent.parent / "output"
@@ -47,7 +49,8 @@ def _write_bundle(path, frames, metadata):
         os.replace(tmp / "metadata.json", path / "metadata.json")
 
 
-def run_pool(cfg, options=None, output_root=OUTPUT_ROOT, stage="all", overwrite=False):
+def run_pool(cfg, options=None, output_root=OUTPUT_ROOT, stage="all", overwrite=False,
+             max_deadline=None):
     options = options or EnrichmentOptions()
     root = output_root / cfg.pool_id
     shared = root / "shared"
@@ -68,6 +71,51 @@ def run_pool(cfg, options=None, output_root=OUTPUT_ROOT, stage="all", overwrite=
         return
     if not cache.exists():
         raise click.ClickException(f"Missing {cache}; run --stage shared first")
+    if max_deadline is not None:
+        if overwrite:
+            raise click.ClickException(
+                "History results are never overwritten; use a new --output-dir"
+            )
+        jobs = []
+        if stage == "analytical" or (stage == "all" and options.run_analytical):
+            jobs.extend(
+                ("analytical", psi, options.analytical_repetitions)
+                for psi in options.analytical_psis
+            )
+        if stage == "combinatorial" or (stage == "all" and options.run_combinatorial):
+            jobs.append(("combinatorial", 1.0, options.combinatorial_repetitions))
+        # Claim the complete output directory before running any optimizer.
+        destination = root / "search_history"
+        destination.mkdir(parents=True, exist_ok=False)
+        snapshot = hashlib.sha256(cache.read_bytes()).hexdigest()
+        inputs = pl.read_parquet(cache)
+        for method, psi, repetitions in jobs:
+            path = destination / method / f"psi={psi!r}"
+            history, runs = run_search_history(
+                inputs,
+                cfg,
+                method,
+                psi,
+                repetitions,
+                max_deadline,
+            )
+            _write_bundle(
+                path,
+                {"history.parquet": history, "runs.parquet": runs},
+                {
+                    "pool_id": cfg.pool_id,
+                    "method": method,
+                    "psi": psi,
+                    "max_deadline_s": max_deadline,
+                    "repetitions": repetitions,
+                    "input_sha256": snapshot,
+                    "elapsed_s": "Wall clock since optimizer entry; common swap setup excluded",
+                    "valuation": "All published allocations simulated after the search",
+                    "completion": "Algorithm finished its numerical search; not a global optimality certificate",
+                },
+            )
+            click.echo(f"Saved {path}")
+        return
     inputs = pl.read_parquet(cache)
     snapshot = hashlib.sha256(cache.read_bytes()).hexdigest()
     base = replace(options, run_observed=False, run_analytical=False, run_combinatorial=False)
@@ -139,12 +187,14 @@ def _prompt_values(label, default, parser):
 
 
 @click.command()
+@click.option("--max-deadline", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="One search up to this maximum; save and value all improvements afterward.")
 @click.argument("pool_id", required=False)
 @click.option("--stage", type=click.Choice(["all", "shared", "observed", "analytical", "combinatorial"]), default=None)
 @click.option("--overwrite/--no-overwrite", default=None, help="Replace only selected experiment partitions.")
 @click.option("--all", "process_all", is_flag=True, help="Process all pools.")
 @click.option("--parallel", is_flag=True, help="Parallelize pools (with --all).")
-@click.option("--deadlines", default=None, help="Comma-separated combinatorial deadlines in seconds; e.g. 3,10,20.")
+@click.option("--deadlines", default=None, help="Legacy mode only: comma-separated combinatorial deadlines. Use --max-deadline for search history.")
 @click.option("--combinatorial-runs", "combinatorial_runs", type=click.IntRange(min=1), default=None, help="Repeated combinatorial runs per deadline.")
 @click.option("--psi", "--psis", default=None, help="Comma-separated analytical fee-sharing exponents; e.g. 0.2,0.5,1 (default: 1).")
 @click.option("--analytical-runs", "analytical_runs", type=click.IntRange(min=1), default=None, help="Repeated analytical runs.")
@@ -154,11 +204,21 @@ def _prompt_values(label, default, parser):
 @click.option("--data-root", type=click.Path(file_okay=False, path_type=Path), default=None, help="Root directory of raw pool CSV folders.")
 @click.option("--output-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Root directory for generated Parquet datasets.")
 @click.option("--interactive/--no-interactive", default=None, help="Guided prompts, or defaults for missing values.")
-def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str | None, psi: str | None,
+def main(max_deadline, pool_id: str | None, process_all: bool, parallel: bool, deadlines: str | None, psi: str | None,
          combinatorial_runs: int | None, analytical_runs: int | None, analytical: bool | None, combinatorial: bool | None,
          deadline_only: bool | None, data_root: Path | None, output_dir: Path | None,
          interactive: bool | None, stage: str | None, overwrite: bool | None) -> None:
     """Produce common, observed-JIT, analytical and combinatorial datasets."""
+    if max_deadline is not None:
+        if not math.isfinite(max_deadline):
+            raise click.BadParameter("Maximum deadline must be finite")
+        if deadlines is not None or deadline_only is False:
+            raise click.UsageError("Use only --max-deadline in history mode, without candidate cap")
+        if overwrite:
+            raise click.UsageError("History mode never overwrites existing outputs")
+        deadline_only = True
+        if stage in ("shared", "observed"):
+            raise click.UsageError("--max-deadline applies to optimizer stages")
     # Never prompt in automation; automatically guide only on a real terminal.
     guide = sys.stdin.isatty() if interactive is None else interactive
     if process_all:
@@ -199,7 +259,7 @@ def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str 
             if analytical_runs is None:
                 analytical_runs = click.prompt("Analytical runs", default=3, type=click.IntRange(min=1))
         if stage == "combinatorial" or (stage == "all" and combinatorial):
-            if deadlines is None:
+            if deadlines is None and max_deadline is None:
                 deadlines = _prompt_values("Deadlines in seconds (comma-separated)", "20", _parse_deadlines)
             if combinatorial_runs is None:
                 combinatorial_runs = click.prompt("Combinatorial runs per deadline", default=3, type=click.IntRange(min=1))
@@ -247,7 +307,7 @@ def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str 
     overwrite = bool(overwrite)
     if parallel and len(pools) > 1:
         with ProcessPoolExecutor(max_workers=len(pools)) as ex:
-            futures = {ex.submit(run_pool, cfg, options, output_dir or OUTPUT_ROOT, stage, overwrite): cfg.pool_id for cfg in pools}
+            futures = {ex.submit(run_pool, cfg, options, output_dir or OUTPUT_ROOT, stage, overwrite, max_deadline): cfg.pool_id for cfg in pools}
             failures = []
             for fut in as_completed(futures):
                 try:
@@ -259,7 +319,7 @@ def main(pool_id: str | None, process_all: bool, parallel: bool, deadlines: str 
                 raise click.ClickException(f"{len(failures)} pool(s) failed")
     else:
         for cfg in pools:
-            run_pool(cfg, options, output_dir or OUTPUT_ROOT, stage, overwrite)
+            run_pool(cfg, options, output_dir or OUTPUT_ROOT, stage, overwrite, max_deadline)
 
 
 if __name__ == "__main__":

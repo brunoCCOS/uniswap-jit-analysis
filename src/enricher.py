@@ -15,7 +15,11 @@ from tqdm import tqdm
 from src.config import PoolConfig
 from src.fee_accounting import one_range_fee, UnsupportedFeeCase
 from src.detector import JITSandwich, detect_jit
-from src.optimizers import run_simulation_optimizer, run_analytical_optimizer, evaluate_observed_jit
+from src.optimizers import (
+    run_simulation_optimizer, run_analytical_optimizer, evaluate_observed_jit,
+    _build_jit_objects,
+)
+from uniswap_utils.position import Position
 from src.price import (
     Q96,
     parse_sqrt_x96,
@@ -1276,3 +1280,96 @@ def enrich_pool_datasets(
     return EnrichmentOutput(shared=shared, observed_jit=_frame(context.observed),
         analytical=_analytical_frame(context.analytical), combinatorial=_frame(context.combinatorial),
         segments=segments, sandwiches=sandwiches, summary=_frame(context.summary), inputs=_frame(context.inputs))
+
+
+def run_search_history(inputs, cfg, method, psi, repetitions, max_deadline):
+    """Run once to the maximum deadline, then value every saved allocation."""
+    history_rows = []
+    run_rows = []
+    for record in inputs.iter_rows(named=True):
+        payload = json.loads(record["payload"])
+        args = payload["args"]
+        for run_index in range(1, repetitions + 1):
+            state_data = args["state"]
+            state = PoolState(
+                tick=state_data["tick"],
+                sqrt_x96=state_data["sqrt_x96"],
+                active_liq=state_data["active_liq"],
+            )
+            for tick, delta in state_data["tick_deltas"].items():
+                state._add_delta(int(tick), delta)
+            utility, _ = _build_jit_objects(
+                state,
+                JITSandwich(**args["jit"]),
+                cfg,
+                args["amount_in_raw"],
+                args["direction_up"],
+                args["p0"],
+                args["p1"],
+                args["active_liq_start"],
+            )
+            result = utility.optimize_with_history(
+                args["budget"],
+                max_deadline,
+                method=method,
+                psi=psi,
+            )
+            # Search has returned: these simulations do not affect elapsed_s.
+            scores = {}
+            for improvement_index, improvement in enumerate(result["history"]):
+                allocation = improvement["allocation"]
+                key = json.dumps(allocation, sort_keys=True)
+                if key not in scores:
+                    positions = [
+                        Position(p["liquidity"], p["lower_tick"], p["upper_tick"])
+                        for p in allocation
+                    ]
+                    scores[key] = (
+                        utility.positions_utility_components(positions, psi=psi)
+                        if positions
+                        else {
+                            "utility_usd": 0.0,
+                            "fees_usd": 0.0,
+                            "inventory_pnl_usd": 0.0,
+                        }
+                    )
+                score = scores[key]
+                for field in ("utility_usd", "fees_usd", "inventory_pnl_usd"):
+                    if not math.isfinite(float(score[field])):
+                        raise ValueError(f"Invalid history {field}")
+                history_rows.append(
+                    {
+                        "swap_id": record["swap_id"],
+                        "method": method,
+                        "psi": psi,
+                        "run_index": run_index,
+                        "improvement_index": improvement_index,
+                        "elapsed_s": improvement["elapsed_s"],
+                        "candidates_evaluated": improvement["candidates_evaluated"],
+                        "search_space_size": improvement["search_space_size"],
+                        "search_units_resolved": improvement["search_units_resolved"],
+                        "search_space_unit": improvement["search_space_unit"],
+                        "selection_score": improvement["selection_score"],
+                        "allocation": json.dumps(allocation),
+                        "utility_usd": float(score["utility_usd"]),
+                        "fees_usd": float(score["fees_usd"]),
+                        "inventory_pnl_usd": float(score["inventory_pnl_usd"]),
+                    }
+                )
+            run_rows.append(
+                {
+                    "swap_id": record["swap_id"],
+                    "method": method,
+                    "psi": psi,
+                    "run_index": run_index,
+                    "max_deadline_s": max_deadline,
+                    "candidates_evaluated": result["candidates_evaluated"],
+                    "search_space_size": result["search_space_size"],
+                    "search_units_resolved": result["search_units_resolved"],
+                    "search_space_unit": result["search_space_unit"],
+                    "status": result["status"],
+                    "search_completed": result["search_completed"],
+                    "optimality_certified": result["optimality_certified"],
+                }
+            )
+    return _frame(history_rows), _frame(run_rows)
