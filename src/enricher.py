@@ -767,12 +767,21 @@ def _walk_segments(
     Walk tick segments for a swap and emit one segment record per crossed tick range.
     Returns the list of segment dicts so the caller can aggregate fees.
     """
-    if initial_tick == final_tick or initial_sqrt == 0 or final_sqrt == 0:
+    if initial_sqrt == 0 or final_sqrt == 0 or initial_sqrt == final_sqrt:
         return []
 
-    boundaries = state.ticks_between(initial_tick, final_tick)
-    if not boundaries:
-        return []
+    # V3 crossing convention: upward crosses (initial_tick, final_tick],
+    # downward crosses (final_tick, initial_tick]. The latter includes a
+    # possible zero-distance crossing at the starting price boundary.
+    if direction_up:
+        ticks = state._sorted_ticks.irange(initial_tick + 1, final_tick)
+    else:
+        ticks = state._sorted_ticks.irange(final_tick + 1, initial_tick, reverse=True)
+    # Initialized boundaries and the actual endpoint are distinct events.
+    # Clamp only for tick_to_sqrt_x96's float rounding at exact endpoints.
+    lo, hi = sorted((initial_sqrt, final_sqrt))
+    endpoints = [(max(lo, min(hi, tick_to_sqrt_x96(t))), t, True) for t in ticks]
+    endpoints.append((final_sqrt, final_tick, False))
 
     dec0, dec1 = cfg.token0_decimals, cfg.token1_decimals
 
@@ -782,13 +791,15 @@ def _walk_segments(
     seg_index = 0
     result: list[dict] = []
 
-    for i, boundary_tick in enumerate(boundaries):
-        # Use actual final sqrtPrice for the last boundary; tick formula for intermediate ones.
-        # This ensures the first and last segments use the real prices from the pool,
-        # not an approximation from tick_to_sqrt_x96.
-        is_last = i == len(boundaries) - 1
-        boundary_sqrt = final_sqrt if is_last else tick_to_sqrt_x96(boundary_tick)
-        if boundary_sqrt == 0:
+    for boundary_sqrt, boundary_tick, crosses in endpoints:
+        if boundary_sqrt == current_sqrt:
+            if crosses:
+                if direction_up:
+                    state.cross_tick_up(boundary_tick)
+                else:
+                    state.cross_tick_down(boundary_tick)
+                active_liq = state.active_liq
+                current_tick = boundary_tick if direction_up else boundary_tick - 1
             continue
 
         # Amount produced by the V3 formula for this segment.
@@ -834,15 +845,15 @@ def _walk_segments(
         result.append(seg)
         segment_records.append(seg)
 
-        # Cross the tick boundary — update liquidity for next segment
-        if direction_up:
-            state.cross_tick_up(boundary_tick)
-        else:
-            state.cross_tick_down(boundary_tick)
-        active_liq = state.active_liq
-
+        # An intra-tick endpoint changes price, not active liquidity.
+        if crosses:
+            if direction_up:
+                state.cross_tick_up(boundary_tick)
+            else:
+                state.cross_tick_down(boundary_tick)
+            active_liq = state.active_liq
         current_sqrt = boundary_sqrt
-        current_tick = boundary_tick
+        current_tick = (boundary_tick if direction_up else boundary_tick - 1) if crosses else final_tick
         seg_index += 1
 
     return result
